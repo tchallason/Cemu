@@ -548,6 +548,15 @@ if (ENABLE_VULKAN)
   )
 endif()
 
+if(ENABLE_OPENXR)
+  target_sources(CemuCafe PRIVATE
+    HW/Latte/Renderer/Vulkan/VR/OpenXrManager.cpp
+    HW/Latte/Renderer/Vulkan/VR/OpenXrManager.h
+    HW/Latte/Renderer/Vulkan/VR/VulkanRendererVR.cpp
+  )
+  target_link_libraries(CemuCafe PRIVATE OpenXR::headers OpenXR::openxr_loader)
+endif()
+
 if(APPLE)
 	target_sources(CemuCafe PRIVATE
 	    HW/Latte/Renderer/MetalView.mm

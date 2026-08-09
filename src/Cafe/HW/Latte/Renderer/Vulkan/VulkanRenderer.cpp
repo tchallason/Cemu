@@ -5,6 +5,9 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanTextureReadback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/CocoaSurface.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
+#if ENABLE_OPENXR
+#include "Cafe/HW/Latte/Renderer/Vulkan/VR/OpenXrManager.h"
+#endif
 
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
@@ -537,12 +540,32 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 	create_info.ppEnabledLayerNames = m_layerNames.data();
 	create_info.enabledLayerCount = m_layerNames.size();
 
-	err = vkCreateInstance(&create_info, nullptr, &m_instance);
+#if ENABLE_OPENXR
+	// the XR runtime must participate in instance creation (XR_KHR_vulkan_enable2),
+	// so connect to it before Vulkan is initialized
+	if (OpenXrManager::IsRequested())
+	{
+		m_vrActive = OpenXrManager::Instance().InitInstanceAndSystem();
+		if (!m_vrActive)
+			cemuLog_log(LogType::Force, "OpenXR: initialization failed, continuing without VR");
+	}
+	auto createVkInstance = [&](VkInstanceCreateInfo& ci) -> VkResult {
+		if (m_vrActive)
+			return OpenXrManager::Instance().CreateVkInstance(ci, &m_instance);
+		return vkCreateInstance(&ci, nullptr, &m_instance);
+	};
+#else
+	auto createVkInstance = [&](VkInstanceCreateInfo& ci) -> VkResult {
+		return vkCreateInstance(&ci, nullptr, &m_instance);
+	};
+#endif
+
+	err = createVkInstance(create_info);
 
 	if (err == VK_ERROR_LAYER_NOT_PRESENT) {
 		cemuLog_log(LogType::Force, "Failed to enable vulkan validation (VK_LAYER_KHRONOS_validation)");
 		create_info.enabledLayerCount = 0;
-		err = vkCreateInstance(&create_info, nullptr, &m_instance);
+		err = createVkInstance(create_info);
 	}
 
 	if (err != VK_SUCCESS)
@@ -610,6 +633,24 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		cemuLog_log(LogType::Force, "No physical GPU could be found with the required extensions and swap chain support.");
 		throw std::runtime_error("No physical GPU could be found with the required extensions and swap chain support.");
 	}
+
+#if ENABLE_OPENXR
+	// rendering must happen on the adapter the headset is attached to
+	if (m_vrActive)
+	{
+		VkPhysicalDevice xrDevice = OpenXrManager::Instance().GetVulkanPhysicalDevice(m_instance);
+		if (xrDevice != VK_NULL_HANDLE && IsDeviceSuitable(surface, xrDevice))
+		{
+			m_physicalDevice = xrDevice;
+		}
+		else
+		{
+			cemuLog_log(LogType::Force, "OpenXR: headset GPU is not usable by Cemu, continuing without VR");
+			OpenXrManager::Instance().Shutdown();
+			m_vrActive = false;
+		}
+	}
+#endif
 
 	CheckDeviceExtensionSupport(m_physicalDevice, m_featureControl); // todo - merge this with GetDeviceFeatures and separate from IsDeviceSuitable?
 
@@ -743,7 +784,13 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 	std::vector<const char*> used_extensions;
 	VkDeviceCreateInfo createInfo = CreateDeviceCreateInfo(queueCreateInfos, deviceFeatures, deviceExtensionFeatures, used_extensions);
 
-	VkResult result = vkCreateDevice(m_physicalDevice, &createInfo, nullptr, &m_logicalDevice);
+	VkResult result;
+#if ENABLE_OPENXR
+	if (m_vrActive)
+		result = OpenXrManager::Instance().CreateVkDevice(m_physicalDevice, createInfo, &m_logicalDevice);
+	else
+#endif
+	result = vkCreateDevice(m_physicalDevice, &createInfo, nullptr, &m_logicalDevice);
 	if (result != VK_SUCCESS)
 	{
 		cemuLog_log(LogType::Force, "Vulkan: Unable to create a logical device. Error {}", (sint32)result);
@@ -754,6 +801,15 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 
 	vkGetDeviceQueue(m_logicalDevice, m_indices.graphicsFamily, 0, &m_graphicsQueue);
 	vkGetDeviceQueue(m_logicalDevice, m_indices.graphicsFamily, 0, &m_presentQueue);
+
+#if ENABLE_OPENXR
+	if (m_vrActive && !OpenXrManager::Instance().InitSession(m_instance, m_physicalDevice, m_logicalDevice, m_indices.graphicsFamily, 0))
+	{
+		cemuLog_log(LogType::Force, "OpenXR: session creation failed, continuing without VR");
+		OpenXrManager::Instance().Shutdown();
+		m_vrActive = false;
+	}
+#endif
 
 	vkDestroySurfaceKHR(m_instance, surface, nullptr);
 
@@ -852,6 +908,13 @@ VulkanRenderer::~VulkanRenderer()
 	SubmitCommandBuffer();
 	WaitDeviceIdle();
 	WaitCommandBufferFinished(GetCurrentCommandBufferId());
+#if ENABLE_OPENXR
+	if (m_vrActive)
+	{
+		OpenXrManager::Instance().Shutdown();
+		m_vrActive = false;
+	}
+#endif
 	// shut down pipeline save thread
 	m_destructionRequested = true;
 	m_pipeline_cache_semaphore.notify();
@@ -2997,10 +3060,34 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 
 	const size_t currentFrameCmdBufferID = GetCurrentCommandBufferId();
 
+#if ENABLE_OPENXR
+	bool xrFrameStarted = false;
+	if (mainWindow && m_vrActive)
+	{
+		auto& xr = OpenXrManager::Instance();
+		xr.PollEvents();
+		if (xr.IsSessionRunning())
+		{
+			if (xr.BeginFrame())
+			{
+				VkImage xrImage = xr.AcquireImage();
+				if (xrImage != VK_NULL_HANDLE)
+					RecordVRMirrorBlit(chainInfo, xrImage, xr.GetSwapchainExtent());
+			}
+			xrFrameStarted = true;
+		}
+	}
+#endif
+
 	VkSemaphore presentSemaphore = chainInfo.m_presentSemaphores[chainInfo.swapchainImageIndex];
 	SubmitCommandBuffer(presentSemaphore); // submit all command and signal semaphore
 
 	cemu_assert_debug(m_numSubmittedCmdBuffers > 0);
+
+#if ENABLE_OPENXR
+	if (xrFrameStarted)
+		OpenXrManager::Instance().OnFrameSubmitted();
+#endif
 
 	// wait for the previous frame to finish rendering
 	WaitCommandBufferFinished(m_commandBufferIDOfPrevFrame);

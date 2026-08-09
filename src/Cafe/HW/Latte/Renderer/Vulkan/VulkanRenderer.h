@@ -497,6 +497,14 @@ private:
 	bool UpdateSwapchainProperties(bool mainWindow);
 	void SwapBuffer(bool mainWindow);
 
+#if ENABLE_OPENXR
+public:
+	bool IsVRActive() const { return m_vrActive; }
+private:
+	void RecordVRMirrorBlit(SwapchainInfoVk& chainInfo, VkImage xrImage, VkExtent2D xrExtent);
+	bool m_vrActive = false;
+#endif
+
 	VkDescriptorSetLayout m_swapchainDescriptorSetLayout;
 
 	VkQueue m_graphicsQueue, m_presentQueue;
