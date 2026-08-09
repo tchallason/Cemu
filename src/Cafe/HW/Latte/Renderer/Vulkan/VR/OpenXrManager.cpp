@@ -2,6 +2,7 @@
 
 #if ENABLE_OPENXR
 
+#include "Cafe/HW/Latte/Renderer/Vulkan/VR/VRGameProfile.h"
 #include "config/CemuConfig.h"
 #include "util/helpers/helpers.h"
 
@@ -359,9 +360,52 @@ bool OpenXrManager::BeginFrame()
 	}
 
 	m_frameInFlight = true;
-	if (m_shouldRenderThisFrame && m_recenterRequested.exchange(false))
-		UpdateScreenPose();
+	if (m_shouldRenderThisFrame)
+	{
+		if (m_recenterRequested.exchange(false))
+			UpdateScreenPose();
+		if (m_activeProfile)
+			m_activeProfile->OnPresent();
+	}
 	return m_shouldRenderThisFrame;
+}
+
+void OpenXrManager::ActivateProfileForTitle(uint64 titleId)
+{
+	m_activeProfile = VRProfileRegistry::Instance().FindForTitle(titleId);
+	if (m_activeProfile)
+	{
+		cemuLog_log(LogType::Force, "OpenXR: activating VR game profile \"{}\" for title {:016x}", m_activeProfile->GetName(), titleId);
+		m_activeProfile->OnSessionStarted();
+	}
+	else
+	{
+		cemuLog_log(LogType::Force, "OpenXR: no VR game profile for title {:016x}, using theater mode", titleId);
+	}
+}
+
+bool OpenXrManager::LocateEyeViews(EyeView outViews[2])
+{
+	XrViewLocateInfo locateInfo{ XR_TYPE_VIEW_LOCATE_INFO };
+	locateInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+	locateInfo.displayTime = m_predictedDisplayTime;
+	locateInfo.space = m_localSpace;
+
+	XrViewState viewState{ XR_TYPE_VIEW_STATE };
+	XrView views[2] = { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } };
+	uint32 viewCount = 0;
+	if (XR_FAILED(xrLocateViews(m_session, &locateInfo, &viewState, 2, &viewCount, views)))
+		return false;
+	constexpr XrViewStateFlags required = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
+	if (viewCount != 2 || (viewState.viewStateFlags & required) != required)
+		return false;
+
+	for (int i = 0; i < 2; i++)
+	{
+		outViews[i].pose = views[i].pose;
+		outViews[i].fov = views[i].fov;
+	}
+	return true;
 }
 
 void OpenXrManager::UpdateScreenPose()
@@ -506,6 +550,7 @@ void OpenXrManager::Shutdown()
 	m_frameInFlight = false;
 	m_waitResultReady = false;
 	m_waitRequested = false;
+	m_activeProfile = nullptr;
 }
 
 #endif // ENABLE_OPENXR

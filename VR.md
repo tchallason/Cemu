@@ -55,5 +55,21 @@ The simulator window shows the composited headset view; check `log.txt` for
 - Everything is guarded by `ENABLE_OPENXR` (CMake option, default ON for Windows;
   requires `ENABLE_VULKAN`).
 
-Planned next: VR controller/headset motion mapped onto the GamePad motion API
-(Phase 2), then per-game stereo camera profiles (Phase 3).
+## Per-game VR profiles
+
+`src/Cafe/HW/Latte/Renderer/Vulkan/VR/VRGameProfile.h` defines the per-title
+enhancement layer, modeled on Crementif's BotW-BetterVR (MIT) but running
+in-process. A profile is matched by title ID when a game boots with VR active,
+registers HLE hooks via `osLib_addFunction` (called from graphic-pack ASM patches
+in the game's PPC code), and reads headset state through
+`OpenXrManager::LocateEyeViews`. Games without a profile use theater mode.
+
+Profile skeletons exist for Wind Waker HD and Mario Kart 8
+(`VR/profiles/`); their camera hook sites still need reverse engineering and
+matching graphic packs. BotW itself is covered by running BotW-BetterVR's layer
+against this fork (verified compatible — it attaches through Cemu's exported
+modding interface).
+
+Planned next: stereo projection layers (XrCompositionLayerProjection + per-eye
+swapchains) so profiles can render true stereo, VR controller/headset motion
+mapped onto the GamePad motion API, then the first real camera hook for WWHD.

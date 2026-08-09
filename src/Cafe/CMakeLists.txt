@@ -552,7 +552,11 @@ if(ENABLE_OPENXR)
   target_sources(CemuCafe PRIVATE
     HW/Latte/Renderer/Vulkan/VR/OpenXrManager.cpp
     HW/Latte/Renderer/Vulkan/VR/OpenXrManager.h
+    HW/Latte/Renderer/Vulkan/VR/VRGameProfile.cpp
+    HW/Latte/Renderer/Vulkan/VR/VRGameProfile.h
     HW/Latte/Renderer/Vulkan/VR/VulkanRendererVR.cpp
+    HW/Latte/Renderer/Vulkan/VR/profiles/ProfileMarioKart8.cpp
+    HW/Latte/Renderer/Vulkan/VR/profiles/ProfileWindWakerHD.cpp
   )
   target_link_libraries(CemuCafe PRIVATE OpenXR::headers OpenXR::openxr_loader)
 endif()

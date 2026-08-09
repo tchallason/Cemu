@@ -63,6 +63,21 @@ public:
 	// Safe to call from any thread; applied on the next rendered frame.
 	void RequestRecenter() { m_recenterRequested = true; }
 
+	// Activates the per-game VR profile matching titleId, if one is registered.
+	// Called once after InitSession; the profile's OnSessionStarted runs here.
+	void ActivateProfileForTitle(uint64 titleId);
+	class VRGameProfile* GetActiveProfile() const { return m_activeProfile; }
+
+	struct EyeView
+	{
+		XrPosef pose;
+		XrFovf fov;
+	};
+	// Locates both stereo eye views in LOCAL space at the current frame's predicted
+	// display time. Only valid between BeginFrame and OnFrameSubmitted. Returns
+	// false when tracking data isn't available yet.
+	bool LocateEyeViews(EyeView outViews[2]);
+
 	VkExtent2D GetSwapchainExtent() const { return { m_swapchainWidth, m_swapchainHeight }; }
 
 	void Shutdown();
@@ -95,6 +110,8 @@ private:
 	// virtual screen placement (LOCAL space)
 	XrPosef m_screenPose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -2.0f } };
 	std::atomic<bool> m_recenterRequested{ true };
+
+	class VRGameProfile* m_activeProfile = nullptr;
 
 	// frame-wait thread state
 	std::thread m_frameWaitThread;

@@ -809,6 +809,8 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		OpenXrManager::Instance().Shutdown();
 		m_vrActive = false;
 	}
+	if (m_vrActive)
+		OpenXrManager::Instance().ActivateProfileForTitle(CafeSystem::GetForegroundTitleId());
 #endif
 
 	vkDestroySurfaceKHR(m_instance, surface, nullptr);
