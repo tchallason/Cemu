@@ -8,17 +8,26 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 // Manages the OpenXR runtime connection and the VR mirror of Cemu's TV output.
 // Phase 1 ("theater mode"): the finished TV frame is blitted into an XR swapchain
-// and composited as a head-locked-space quad layer. No per-game stereo yet.
+// and composited as a quad layer floating in the user's space. No per-game stereo yet.
+//
+// Frame pacing: xrWaitFrame blocks until the compositor wants the next frame, which
+// would chain the emulator's present rate to the headset refresh if called on the
+// render thread. A dedicated wait thread absorbs that block; the render thread's
+// BeginFrame() only consumes an already-completed wait and never stalls.
 //
 // Lifecycle (all driven by VulkanRenderer):
 //   InitInstanceAndSystem()  - before Vulkan init; connects to the runtime
 //   CreateVkInstance/GetVulkanPhysicalDevice/CreateVkDevice - Vulkan interop
 //     (XR_KHR_vulkan_enable2 requires the runtime to participate in device creation)
-//   InitSession()            - after VkDevice exists
+//   InitSession()            - after VkDevice exists; also starts the wait thread
 //   PollEvents() + BeginFrame()/AcquireImage()/OnFrameSubmitted() - per present
 //   Shutdown()               - renderer teardown
 class OpenXrManager
@@ -26,7 +35,7 @@ class OpenXrManager
 public:
 	static OpenXrManager& Instance();
 
-	// true if the user requested VR (CEMU_VR=1 environment variable for now; settings UI later)
+	// true if the user enabled VR (settings checkbox, or CEMU_VR=1 environment variable)
 	static bool IsRequested();
 
 	bool InitInstanceAndSystem();
@@ -43,11 +52,16 @@ public:
 	void PollEvents();
 
 	// Frame loop. BeginFrame returns true if a frame should be rendered this present.
+	// Non-blocking: returns false when the compositor isn't ready for a new frame yet.
 	bool BeginFrame();
 	// Acquires the XR swapchain image to blit into. Only call if BeginFrame returned true.
 	VkImage AcquireImage();
 	// Call after the command buffer containing the blit was submitted to the queue.
 	void OnFrameSubmitted();
+
+	// Re-places the virtual screen in front of the user's current gaze (yaw only).
+	// Safe to call from any thread; applied on the next rendered frame.
+	void RequestRecenter() { m_recenterRequested = true; }
 
 	VkExtent2D GetSwapchainExtent() const { return { m_swapchainWidth, m_swapchainHeight }; }
 
@@ -58,21 +72,38 @@ private:
 
 	bool LoadExtensionFunctions();
 	void HandleSessionStateChange(XrSessionState newState);
+	void UpdateScreenPose();
+	void FrameWaitThreadLoop();
+	void RequestNextFrameWait();
 
 	XrInstance m_xrInstance = XR_NULL_HANDLE;
 	XrSystemId m_systemId = XR_NULL_SYSTEM_ID;
 	XrSession m_session = XR_NULL_HANDLE;
 	XrSpace m_localSpace = XR_NULL_HANDLE;
+	XrSpace m_viewSpace = XR_NULL_HANDLE;
 	XrSwapchain m_swapchain = XR_NULL_HANDLE;
 	std::vector<XrSwapchainImageVulkan2KHR> m_swapchainImages;
 	uint32 m_swapchainWidth = 1920;
 	uint32 m_swapchainHeight = 1080;
 
 	XrSessionState m_sessionState = XR_SESSION_STATE_UNKNOWN;
-	bool m_sessionRunning = false;
+	std::atomic<bool> m_sessionRunning{ false };
 	bool m_frameInFlight = false;
 	XrTime m_predictedDisplayTime = 0;
 	bool m_shouldRenderThisFrame = false;
+
+	// virtual screen placement (LOCAL space)
+	XrPosef m_screenPose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -2.0f } };
+	std::atomic<bool> m_recenterRequested{ true };
+
+	// frame-wait thread state
+	std::thread m_frameWaitThread;
+	std::mutex m_frameMutex;
+	std::condition_variable m_frameCv;
+	bool m_waitRequested = false;
+	bool m_waitResultReady = false;
+	XrFrameState m_pendingFrameState{ XR_TYPE_FRAME_STATE };
+	std::atomic<bool> m_threadStop{ false };
 
 	// XR_KHR_vulkan_enable2 entry points (must be loaded via xrGetInstanceProcAddr)
 	PFN_xrGetVulkanGraphicsRequirements2KHR m_xrGetVulkanGraphicsRequirements2KHR = nullptr;

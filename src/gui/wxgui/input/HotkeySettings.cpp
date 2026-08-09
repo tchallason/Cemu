@@ -1,5 +1,8 @@
 #include "wxgui/input/HotkeySettings.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#if ENABLE_OPENXR
+#include "Cafe/HW/Latte/Renderer/Vulkan/VR/OpenXrManager.h"
+#endif
 #include "interface/WindowSystem.h"
 #include <config/ActiveSettings.h>
 #include "input/InputManager.h"
@@ -158,6 +161,9 @@ HotkeySettings::HotkeySettings(wxWindow* parent)
 	CreateHotkeyRow(_tr("Toggle fullscreen"), s_cfgHotkeys.toggleFullscreen);
 	CreateHotkeyRow(_tr("Take screenshot"), s_cfgHotkeys.takeScreenshot);
 	CreateHotkeyRow(_tr("Toggle fast-forward"), s_cfgHotkeys.toggleFastForward);
+#if ENABLE_OPENXR
+	CreateHotkeyRow(_tr("Recenter VR screen"), s_cfgHotkeys.vrRecenter);
+#endif
 #ifdef CEMU_DEBUG_ASSERT
 	CreateHotkeyRow(_tr("End emulation"), s_cfgHotkeys.endEmulation);
 #endif
@@ -197,6 +203,11 @@ void HotkeySettings::Init(MainWindow* mainWindowFrame)
 		{&s_cfgHotkeys.toggleFastForward, [](void) {
 			 ActiveSettings::SetTimerShiftFactor((ActiveSettings::GetTimerShiftFactor() < 3) ? 3 : 1);
 		 }},
+#if ENABLE_OPENXR
+		{&s_cfgHotkeys.vrRecenter, [](void) {
+			 OpenXrManager::Instance().RequestRecenter();
+		 }},
+#endif
 		{&s_cfgHotkeys.exitApplication, [](void) {
 			auto closeEvent = new wxCloseEvent{wxEVT_CLOSE_WINDOW, s_mainWindow->GetId()};
 			closeEvent->SetCanVeto(false);

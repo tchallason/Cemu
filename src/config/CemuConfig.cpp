@@ -144,6 +144,11 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	fullscreen_scaling = graphic.get("FullscreenScaling", kKeepAspectRatio);
 	async_compile = graphic.get("AsyncCompile", async_compile);
 	vk_accurate_barriers = graphic.get("vkAccurateBarriers", true); // this used to be "VulkanAccurateBarriers" but because we changed the default to true in 1.27.1 the option name had to be changed
+#if ENABLE_OPENXR
+	vr_enabled = graphic.get("VREnabled", false);
+	vr_screen_distance = graphic.get("VRScreenDistance", 2.0f);
+	vr_screen_width = graphic.get("VRScreenWidth", 2.4f);
+#endif
 #ifdef ENABLE_METAL
 	force_mesh_shaders = graphic.get("ForceMeshShaders", false);
 #endif
@@ -377,6 +382,11 @@ XMLConfigParser CemuConfig::Save(XMLConfigParser& parser)
 	graphic.set("FullscreenScaling", fullscreen_scaling);
 	graphic.set("AsyncCompile", async_compile.GetValue());
 	graphic.set("vkAccurateBarriers", vk_accurate_barriers);
+#if ENABLE_OPENXR
+	graphic.set("VREnabled", vr_enabled.GetValue());
+	graphic.set("VRScreenDistance", vr_screen_distance.GetValue());
+	graphic.set("VRScreenWidth", vr_screen_width.GetValue());
+#endif
 
 	auto overlay_node = graphic.set("Overlay");
 	overlay_node.set("Position", overlay.position);

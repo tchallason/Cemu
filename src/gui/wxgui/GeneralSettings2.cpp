@@ -420,6 +420,12 @@ wxPanel* GeneralSettings2::AddGraphicsPage(wxNotebook* notebook)
 		graphic_misc_row->Add(m_force_mesh_shaders, 0, wxALL, 5);
 #endif
 
+#if ENABLE_OPENXR
+		m_vr_enabled = new wxCheckBox(box, wxID_ANY, _("VR headset output (OpenXR)"));
+		m_vr_enabled->SetToolTip(_("Shows the TV output on a virtual screen in a connected VR headset via OpenXR.\nRequires an active OpenXR runtime (SteamVR, Meta Quest Link, ...). Takes effect when a game is started.\nVulkan only"));
+		graphic_misc_row->Add(m_vr_enabled, 0, wxALL, 5);
+#endif
+
 		box_sizer->Add(graphic_misc_row, 1, wxEXPAND, 5);
 		graphics_panel_sizer->Add(box_sizer, 0, wxEXPAND | wxALL, 5);
 	}
@@ -1270,6 +1276,9 @@ void GeneralSettings2::StoreConfig()
 	config.force_mesh_shaders = m_force_mesh_shaders->IsChecked();
 #endif
 	config.async_compile = m_async_compile->IsChecked();
+#if ENABLE_OPENXR
+	config.vr_enabled = m_vr_enabled->IsChecked();
+#endif
 
 	config.overlay.position = (ScreenPosition)m_overlay_position->GetSelection(); wxASSERT((int)config.overlay.position <= (int)ScreenPosition::kBottomRight);
 	config.overlay.text_color = m_overlay_font_color->GetColour().GetRGBA();
@@ -1920,6 +1929,9 @@ void GeneralSettings2::ApplyConfig()
 	m_gx2drawdone_sync->SetValue(config.gx2drawdone_sync);
 #ifdef ENABLE_METAL
 	m_force_mesh_shaders->SetValue(config.force_mesh_shaders);
+#endif
+#if ENABLE_OPENXR
+	m_vr_enabled->SetValue(config.vr_enabled);
 #endif
 	m_upscale_filter->SetSelection(config.upscale_filter);
 	m_downscale_filter->SetSelection(config.downscale_filter);

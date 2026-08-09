@@ -76,6 +76,9 @@ private:
 #ifdef ENABLE_METAL
 	wxCheckBox *m_force_mesh_shaders;
 #endif
+#if ENABLE_OPENXR
+	wxCheckBox *m_vr_enabled;
+#endif
 	wxRadioBox* m_upscale_filter, *m_downscale_filter, *m_fullscreen_scaling;
 	wxChoice* m_overlay_position, *m_notification_position, *m_overlay_scale, *m_notification_scale;
 	wxCheckBox* m_controller_profile_name, *m_controller_low_battery, *m_shader_compiling, *m_friends_data;

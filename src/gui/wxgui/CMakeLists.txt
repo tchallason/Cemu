@@ -175,6 +175,10 @@ if(ENABLE_CUBEB)
 	target_link_libraries(CemuWxGui PRIVATE cubeb::cubeb)
 endif()
 
+if(ENABLE_OPENXR)
+	target_link_libraries(CemuWxGui PRIVATE OpenXR::headers)
+endif()
+
 if(ENABLE_SDL)
 	target_link_libraries(CemuWxGui PRIVATE SDL3::SDL3)
 endif()

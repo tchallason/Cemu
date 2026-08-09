@@ -2,7 +2,11 @@
 
 #if ENABLE_OPENXR
 
+#include "config/CemuConfig.h"
+#include "util/helpers/helpers.h"
+
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -25,6 +29,8 @@ OpenXrManager& OpenXrManager::Instance()
 
 bool OpenXrManager::IsRequested()
 {
+	if (GetConfig().vr_enabled)
+		return true;
 	const char* env = std::getenv("CEMU_VR");
 	return env && env[0] == '1';
 }
@@ -164,7 +170,11 @@ bool OpenXrManager::InitSession(VkInstance instance, VkPhysicalDevice physicalDe
 	XrReferenceSpaceCreateInfo spaceCreateInfo{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
 	spaceCreateInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
 	spaceCreateInfo.poseInReferenceSpace.orientation.w = 1.0f;
-	if (!xrCheck(xrCreateReferenceSpace(m_session, &spaceCreateInfo, &m_localSpace), "xrCreateReferenceSpace"))
+	if (!xrCheck(xrCreateReferenceSpace(m_session, &spaceCreateInfo, &m_localSpace), "xrCreateReferenceSpace (LOCAL)"))
+		return false;
+
+	spaceCreateInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+	if (!xrCheck(xrCreateReferenceSpace(m_session, &spaceCreateInfo, &m_viewSpace), "xrCreateReferenceSpace (VIEW)"))
 		return false;
 
 	// theater-mode swapchain matches the Wii U TV output resolution
@@ -206,6 +216,9 @@ bool OpenXrManager::InitSession(VkInstance instance, VkPhysicalDevice physicalDe
 	if (!xrCheck(xrEnumerateSwapchainImages(m_swapchain, imageCount, &imageCount, reinterpret_cast<XrSwapchainImageBaseHeader*>(m_swapchainImages.data())), "xrEnumerateSwapchainImages"))
 		return false;
 
+	m_threadStop = false;
+	m_frameWaitThread = std::thread(&OpenXrManager::FrameWaitThreadLoop, this);
+
 	cemuLog_log(LogType::Force, "OpenXR: session created ({}x{}, {} swapchain images)", m_swapchainWidth, m_swapchainHeight, imageCount);
 	return true;
 }
@@ -244,13 +257,34 @@ void OpenXrManager::HandleSessionStateChange(XrSessionState newState)
 		XrSessionBeginInfo beginInfo{ XR_TYPE_SESSION_BEGIN_INFO };
 		beginInfo.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
 		if (xrCheck(xrBeginSession(m_session, &beginInfo), "xrBeginSession"))
+		{
 			m_sessionRunning = true;
+			RequestNextFrameWait();
+		}
 		break;
 	}
-	case XR_SESSION_STATE_STOPPING:
-		xrEndSession(m_session);
-		m_sessionRunning = false;
+	case XR_SESSION_STATE_FOCUSED:
+		m_recenterRequested = true;
 		break;
+	case XR_SESSION_STATE_STOPPING:
+	{
+		m_sessionRunning = false;
+		// consume an unused wait slot so the frame loop is balanced before ending
+		std::unique_lock lock(m_frameMutex);
+		if (m_waitResultReady)
+		{
+			m_waitResultReady = false;
+			XrFrameBeginInfo beginInfo{ XR_TYPE_FRAME_BEGIN_INFO };
+			xrBeginFrame(m_session, &beginInfo);
+			XrFrameEndInfo endInfo{ XR_TYPE_FRAME_END_INFO };
+			endInfo.displayTime = m_pendingFrameState.predictedDisplayTime;
+			endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+			xrEndFrame(m_session, &endInfo);
+		}
+		lock.unlock();
+		xrEndSession(m_session);
+		break;
+	}
 	case XR_SESSION_STATE_EXITING:
 	case XR_SESSION_STATE_LOSS_PENDING:
 		m_sessionRunning = false;
@@ -260,24 +294,107 @@ void OpenXrManager::HandleSessionStateChange(XrSessionState newState)
 	}
 }
 
+void OpenXrManager::FrameWaitThreadLoop()
+{
+	SetThreadName("OpenXrFrameWait");
+	while (true)
+	{
+		{
+			std::unique_lock lock(m_frameMutex);
+			m_frameCv.wait(lock, [&] { return m_threadStop || m_waitRequested; });
+			if (m_threadStop)
+				return;
+			m_waitRequested = false;
+		}
+
+		XrFrameWaitInfo waitInfo{ XR_TYPE_FRAME_WAIT_INFO };
+		XrFrameState frameState{ XR_TYPE_FRAME_STATE };
+		XrResult r = xrWaitFrame(m_session, &waitInfo, &frameState);
+
+		std::unique_lock lock(m_frameMutex);
+		if (XR_SUCCEEDED(r))
+		{
+			m_pendingFrameState = frameState;
+			m_waitResultReady = true;
+		}
+		else if (r == XR_ERROR_SESSION_NOT_RUNNING)
+		{
+			// session ended between request and wait; drop the slot
+		}
+		else
+		{
+			cemuLog_log(LogType::Force, "OpenXR: xrWaitFrame failed ({}), pausing VR output", (sint32)r);
+		}
+	}
+}
+
+void OpenXrManager::RequestNextFrameWait()
+{
+	{
+		std::scoped_lock lock(m_frameMutex);
+		m_waitRequested = true;
+	}
+	m_frameCv.notify_one();
+}
+
 bool OpenXrManager::BeginFrame()
 {
 	if (!m_sessionRunning || m_frameInFlight)
 		return false;
 
-	XrFrameWaitInfo waitInfo{ XR_TYPE_FRAME_WAIT_INFO };
-	XrFrameState frameState{ XR_TYPE_FRAME_STATE };
-	if (!xrCheck(xrWaitFrame(m_session, &waitInfo, &frameState), "xrWaitFrame"))
-		return false;
+	{
+		std::scoped_lock lock(m_frameMutex);
+		if (!m_waitResultReady)
+			return false;
+		m_waitResultReady = false;
+		m_predictedDisplayTime = m_pendingFrameState.predictedDisplayTime;
+		m_shouldRenderThisFrame = m_pendingFrameState.shouldRender == XR_TRUE;
+	}
 
 	XrFrameBeginInfo beginInfo{ XR_TYPE_FRAME_BEGIN_INFO };
 	if (!xrCheck(xrBeginFrame(m_session, &beginInfo), "xrBeginFrame"))
+	{
+		RequestNextFrameWait();
 		return false;
+	}
 
 	m_frameInFlight = true;
-	m_predictedDisplayTime = frameState.predictedDisplayTime;
-	m_shouldRenderThisFrame = frameState.shouldRender == XR_TRUE;
+	if (m_shouldRenderThisFrame && m_recenterRequested.exchange(false))
+		UpdateScreenPose();
 	return m_shouldRenderThisFrame;
+}
+
+void OpenXrManager::UpdateScreenPose()
+{
+	XrSpaceLocation location{ XR_TYPE_SPACE_LOCATION };
+	if (XR_FAILED(xrLocateSpace(m_viewSpace, m_localSpace, m_predictedDisplayTime, &location)))
+		return;
+	constexpr XrSpaceLocationFlags required = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+	if ((location.locationFlags & required) != required)
+	{
+		m_recenterRequested = true; // tracking not up yet, retry next frame
+		return;
+	}
+
+	// place the screen along the head's forward direction projected onto the horizontal
+	// plane, keeping it upright (yaw only) so the image never tilts with the head
+	const XrQuaternionf& q = location.pose.orientation;
+	const float fwdX = 2.0f * (q.x * q.z + q.w * q.y) * -1.0f;
+	const float fwdZ = (1.0f - 2.0f * (q.x * q.x + q.y * q.y)) * -1.0f;
+	float len = std::sqrt(fwdX * fwdX + fwdZ * fwdZ);
+	float nx = 0.0f, nz = -1.0f;
+	if (len > 0.001f)
+	{
+		nx = fwdX / len;
+		nz = fwdZ / len;
+	}
+
+	const float distance = GetConfig().vr_screen_distance;
+	const float yaw = std::atan2(-nx, -nz);
+	m_screenPose.position.x = location.pose.position.x + nx * distance;
+	m_screenPose.position.y = location.pose.position.y;
+	m_screenPose.position.z = location.pose.position.z + nz * distance;
+	m_screenPose.orientation = { 0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f) };
 }
 
 VkImage OpenXrManager::AcquireImage()
@@ -313,29 +430,63 @@ void OpenXrManager::OnFrameSubmitted()
 		XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
 		xrReleaseSwapchainImage(m_swapchain, &releaseInfo);
 
-		// 2.4m-wide virtual screen, 2m in front of the seated origin
+		const float screenWidth = GetConfig().vr_screen_width;
 		quadLayer.space = m_localSpace;
 		quadLayer.layerFlags = 0;
 		quadLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
 		quadLayer.subImage.swapchain = m_swapchain;
 		quadLayer.subImage.imageRect = { { 0, 0 }, { (sint32)m_swapchainWidth, (sint32)m_swapchainHeight } };
-		quadLayer.pose.orientation.w = 1.0f;
-		quadLayer.pose.position = { 0.0f, 0.0f, -2.0f };
-		quadLayer.size = { 2.4f, 2.4f * (float)m_swapchainHeight / (float)m_swapchainWidth };
+		quadLayer.pose = m_screenPose;
+		quadLayer.size = { screenWidth, screenWidth * (float)m_swapchainHeight / (float)m_swapchainWidth };
 
 		endInfo.layerCount = 1;
 		endInfo.layers = layers;
 	}
 
 	xrCheck(xrEndFrame(m_session, &endInfo), "xrEndFrame");
+
+	if (m_sessionRunning)
+		RequestNextFrameWait();
 }
 
 void OpenXrManager::Shutdown()
 {
+	m_sessionRunning = false;
+
+	if (m_frameWaitThread.joinable())
+	{
+		// balance an unconsumed wait so the loop invariant holds, then stop the thread.
+		// a thread currently blocked inside xrWaitFrame returns within one frame period
+		// because the previous xrBeginFrame was already called.
+		{
+			std::scoped_lock lock(m_frameMutex);
+			if (m_waitResultReady)
+			{
+				m_waitResultReady = false;
+				XrFrameBeginInfo beginInfo{ XR_TYPE_FRAME_BEGIN_INFO };
+				if (XR_SUCCEEDED(xrBeginFrame(m_session, &beginInfo)))
+				{
+					XrFrameEndInfo endInfo{ XR_TYPE_FRAME_END_INFO };
+					endInfo.displayTime = m_pendingFrameState.predictedDisplayTime;
+					endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+					xrEndFrame(m_session, &endInfo);
+				}
+			}
+			m_threadStop = true;
+		}
+		m_frameCv.notify_one();
+		m_frameWaitThread.join();
+	}
+
 	if (m_swapchain != XR_NULL_HANDLE)
 	{
 		xrDestroySwapchain(m_swapchain);
 		m_swapchain = XR_NULL_HANDLE;
+	}
+	if (m_viewSpace != XR_NULL_HANDLE)
+	{
+		xrDestroySpace(m_viewSpace);
+		m_viewSpace = XR_NULL_HANDLE;
 	}
 	if (m_localSpace != XR_NULL_HANDLE)
 	{
@@ -352,8 +503,9 @@ void OpenXrManager::Shutdown()
 		xrDestroyInstance(m_xrInstance);
 		m_xrInstance = XR_NULL_HANDLE;
 	}
-	m_sessionRunning = false;
 	m_frameInFlight = false;
+	m_waitResultReady = false;
+	m_waitRequested = false;
 }
 
 #endif // ENABLE_OPENXR

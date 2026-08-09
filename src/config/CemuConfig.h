@@ -457,6 +457,13 @@ struct CemuConfig
 
 	ConfigValue<bool> vk_accurate_barriers{ true };
 
+#if ENABLE_OPENXR
+	// VR (OpenXR theater mode)
+	ConfigValue<bool> vr_enabled{ false };
+	ConfigValue<float> vr_screen_distance{ 2.0f }; // meters in front of the seated origin
+	ConfigValue<float> vr_screen_width{ 2.4f }; // meters
+#endif
+
 	struct
 	{
 		ScreenPosition position = ScreenPosition::kDisabled;
