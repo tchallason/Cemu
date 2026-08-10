@@ -199,28 +199,56 @@ bool OpenXrManager::InitSession(VkInstance instance, VkPhysicalDevice physicalDe
 		return false;
 	}
 
-	XrSwapchainCreateInfo swapchainCreateInfo{ XR_TYPE_SWAPCHAIN_CREATE_INFO };
-	swapchainCreateInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
-	swapchainCreateInfo.format = chosenFormat;
-	swapchainCreateInfo.sampleCount = 1;
-	swapchainCreateInfo.width = m_swapchainWidth;
-	swapchainCreateInfo.height = m_swapchainHeight;
-	swapchainCreateInfo.faceCount = 1;
-	swapchainCreateInfo.arraySize = 1;
-	swapchainCreateInfo.mipCount = 1;
-	if (!xrCheck(xrCreateSwapchain(m_session, &swapchainCreateInfo, &m_swapchain), "xrCreateSwapchain"))
+	auto createSwapchain = [&](uint32 width, uint32 height, XrSwapchain& outSwapchain, std::vector<XrSwapchainImageVulkan2KHR>& outImages) -> bool {
+		XrSwapchainCreateInfo swapchainCreateInfo{ XR_TYPE_SWAPCHAIN_CREATE_INFO };
+		swapchainCreateInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+		swapchainCreateInfo.format = chosenFormat;
+		swapchainCreateInfo.sampleCount = 1;
+		swapchainCreateInfo.width = width;
+		swapchainCreateInfo.height = height;
+		swapchainCreateInfo.faceCount = 1;
+		swapchainCreateInfo.arraySize = 1;
+		swapchainCreateInfo.mipCount = 1;
+		if (!xrCheck(xrCreateSwapchain(m_session, &swapchainCreateInfo, &outSwapchain), "xrCreateSwapchain"))
+			return false;
+
+		uint32 imageCount = 0;
+		xrEnumerateSwapchainImages(outSwapchain, 0, &imageCount, nullptr);
+		outImages.resize(imageCount, { XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR });
+		return xrCheck(xrEnumerateSwapchainImages(outSwapchain, imageCount, &imageCount, reinterpret_cast<XrSwapchainImageBaseHeader*>(outImages.data())), "xrEnumerateSwapchainImages");
+	};
+
+	if (!createSwapchain(m_swapchainWidth, m_swapchainHeight, m_swapchain, m_swapchainImages))
 		return false;
 
-	uint32 imageCount = 0;
-	xrEnumerateSwapchainImages(m_swapchain, 0, &imageCount, nullptr);
-	m_swapchainImages.resize(imageCount, { XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR });
-	if (!xrCheck(xrEnumerateSwapchainImages(m_swapchain, imageCount, &imageCount, reinterpret_cast<XrSwapchainImageBaseHeader*>(m_swapchainImages.data())), "xrEnumerateSwapchainImages"))
-		return false;
+	// per-eye swapchains for the stereo projection path, sized to the headset's
+	// recommended per-view resolution
+	XrViewConfigurationView viewConfigs[2] = { { XR_TYPE_VIEW_CONFIGURATION_VIEW }, { XR_TYPE_VIEW_CONFIGURATION_VIEW } };
+	uint32 viewCount = 0;
+	if (xrCheck(xrEnumerateViewConfigurationViews(m_xrInstance, m_systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &viewCount, viewConfigs), "xrEnumerateViewConfigurationViews") && viewCount == 2)
+	{
+		m_eyeWidth = viewConfigs[0].recommendedImageRectWidth;
+		m_eyeHeight = viewConfigs[0].recommendedImageRectHeight;
+		for (int eye = 0; eye < 2; eye++)
+		{
+			if (!createSwapchain(m_eyeWidth, m_eyeHeight, m_eyeSwapchains[eye], m_eyeImages[eye]))
+				return false;
+		}
+	}
+	else
+	{
+		cemuLog_log(LogType::Force, "OpenXR: stereo view configuration unavailable, projection path disabled");
+	}
+
+	const char* stereoTestEnv = std::getenv("CEMU_VR_STEREO_TEST");
+	m_stereoTestMode = stereoTestEnv && stereoTestEnv[0] == '1';
+	if (m_stereoTestMode)
+		cemuLog_log(LogType::Force, "OpenXR: stereo test mode enabled (flat image to both eyes)");
 
 	m_threadStop = false;
 	m_frameWaitThread = std::thread(&OpenXrManager::FrameWaitThreadLoop, this);
 
-	cemuLog_log(LogType::Force, "OpenXR: session created ({}x{}, {} swapchain images)", m_swapchainWidth, m_swapchainHeight, imageCount);
+	cemuLog_log(LogType::Force, "OpenXR: session created (quad {}x{}, eyes {}x{} x2)", m_swapchainWidth, m_swapchainHeight, m_eyeWidth, m_eyeHeight);
 	return true;
 }
 
@@ -360,10 +388,18 @@ bool OpenXrManager::BeginFrame()
 	}
 
 	m_frameInFlight = true;
+	m_frameIsStereo = false;
+	m_frameQuadAcquired = false;
+	m_frameEyesAcquired[0] = m_frameEyesAcquired[1] = false;
 	if (m_shouldRenderThisFrame)
 	{
 		if (m_recenterRequested.exchange(false))
 			UpdateScreenPose();
+
+		const bool wantsStereo = m_stereoTestMode || (m_activeProfile && m_activeProfile->UsesStereoRendering());
+		if (wantsStereo && m_eyeSwapchains[0] != XR_NULL_HANDLE)
+			m_frameIsStereo = LocateEyeViews(m_frameEyeViews);
+
 		if (m_activeProfile)
 			m_activeProfile->OnPresent();
 	}
@@ -441,19 +477,41 @@ void OpenXrManager::UpdateScreenPose()
 	m_screenPose.orientation = { 0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f) };
 }
 
+namespace
+{
+	VkImage AcquireFromXrSwapchain(XrSwapchain swapchain, const std::vector<XrSwapchainImageVulkan2KHR>& images)
+	{
+		XrSwapchainImageAcquireInfo acquireInfo{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+		uint32 imageIndex = 0;
+		if (XR_FAILED(xrAcquireSwapchainImage(swapchain, &acquireInfo, &imageIndex)))
+			return VK_NULL_HANDLE;
+
+		XrSwapchainImageWaitInfo waitInfo{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+		waitInfo.timeout = XR_INFINITE_DURATION;
+		if (XR_FAILED(xrWaitSwapchainImage(swapchain, &waitInfo)))
+			return VK_NULL_HANDLE;
+
+		return images[imageIndex].image;
+	}
+}
+
 VkImage OpenXrManager::AcquireImage()
 {
-	XrSwapchainImageAcquireInfo acquireInfo{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
-	uint32 imageIndex = 0;
-	if (!xrCheck(xrAcquireSwapchainImage(m_swapchain, &acquireInfo, &imageIndex), "xrAcquireSwapchainImage"))
-		return VK_NULL_HANDLE;
+	VkImage image = AcquireFromXrSwapchain(m_swapchain, m_swapchainImages);
+	if (image == VK_NULL_HANDLE)
+		cemuLog_log(LogType::Force, "OpenXR: failed to acquire quad swapchain image");
+	m_frameQuadAcquired = image != VK_NULL_HANDLE;
+	return image;
+}
 
-	XrSwapchainImageWaitInfo waitInfo{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
-	waitInfo.timeout = XR_INFINITE_DURATION;
-	if (!xrCheck(xrWaitSwapchainImage(m_swapchain, &waitInfo), "xrWaitSwapchainImage"))
-		return VK_NULL_HANDLE;
-
-	return m_swapchainImages[imageIndex].image;
+VkImage OpenXrManager::AcquireEyeImage(uint32 eyeIndex)
+{
+	cemu_assert_debug(eyeIndex < 2);
+	VkImage image = AcquireFromXrSwapchain(m_eyeSwapchains[eyeIndex], m_eyeImages[eyeIndex]);
+	if (image == VK_NULL_HANDLE)
+		cemuLog_log(LogType::Force, "OpenXR: failed to acquire eye {} swapchain image", eyeIndex);
+	m_frameEyesAcquired[eyeIndex] = image != VK_NULL_HANDLE;
+	return image;
 }
 
 void OpenXrManager::OnFrameSubmitted()
@@ -463,17 +521,45 @@ void OpenXrManager::OnFrameSubmitted()
 	m_frameInFlight = false;
 
 	XrCompositionLayerQuad quadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
-	const XrCompositionLayerBaseHeader* layers[] = { reinterpret_cast<XrCompositionLayerBaseHeader*>(&quadLayer) };
+	XrCompositionLayerProjection projectionLayer{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
+	XrCompositionLayerProjectionView projectionViews[2] = { { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW }, { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW } };
+	const XrCompositionLayerBaseHeader* layers[1];
 
 	XrFrameEndInfo endInfo{ XR_TYPE_FRAME_END_INFO };
 	endInfo.displayTime = m_predictedDisplayTime;
 	endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 
-	if (m_shouldRenderThisFrame)
+	// release everything acquired this frame first — an unreleased image would wedge
+	// its swapchain for all future frames
+	XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+	for (int eye = 0; eye < 2; eye++)
 	{
-		XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+		if (m_frameEyesAcquired[eye])
+			xrReleaseSwapchainImage(m_eyeSwapchains[eye], &releaseInfo);
+	}
+	if (m_frameQuadAcquired)
 		xrReleaseSwapchainImage(m_swapchain, &releaseInfo);
 
+	if (m_frameIsStereo && m_frameEyesAcquired[0] && m_frameEyesAcquired[1])
+	{
+		for (int eye = 0; eye < 2; eye++)
+		{
+			projectionViews[eye].pose = m_frameEyeViews[eye].pose;
+			projectionViews[eye].fov = m_frameEyeViews[eye].fov;
+			projectionViews[eye].subImage.swapchain = m_eyeSwapchains[eye];
+			projectionViews[eye].subImage.imageRect = { { 0, 0 }, { (sint32)m_eyeWidth, (sint32)m_eyeHeight } };
+		}
+		projectionLayer.space = m_localSpace;
+		projectionLayer.layerFlags = 0;
+		projectionLayer.viewCount = 2;
+		projectionLayer.views = projectionViews;
+
+		layers[0] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&projectionLayer);
+		endInfo.layerCount = 1;
+		endInfo.layers = layers;
+	}
+	else if (m_frameQuadAcquired)
+	{
 		const float screenWidth = GetConfig().vr_screen_width;
 		quadLayer.space = m_localSpace;
 		quadLayer.layerFlags = 0;
@@ -483,6 +569,7 @@ void OpenXrManager::OnFrameSubmitted()
 		quadLayer.pose = m_screenPose;
 		quadLayer.size = { screenWidth, screenWidth * (float)m_swapchainHeight / (float)m_swapchainWidth };
 
+		layers[0] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&quadLayer);
 		endInfo.layerCount = 1;
 		endInfo.layers = layers;
 	}
@@ -526,6 +613,15 @@ void OpenXrManager::Shutdown()
 	{
 		xrDestroySwapchain(m_swapchain);
 		m_swapchain = XR_NULL_HANDLE;
+	}
+	for (int eye = 0; eye < 2; eye++)
+	{
+		if (m_eyeSwapchains[eye] != XR_NULL_HANDLE)
+		{
+			xrDestroySwapchain(m_eyeSwapchains[eye]);
+			m_eyeSwapchains[eye] = XR_NULL_HANDLE;
+		}
+		m_eyeImages[eye].clear();
 	}
 	if (m_viewSpace != XR_NULL_HANDLE)
 	{

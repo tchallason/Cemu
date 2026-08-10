@@ -3072,9 +3072,23 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 		{
 			if (xr.BeginFrame())
 			{
-				VkImage xrImage = xr.AcquireImage();
-				if (xrImage != VK_NULL_HANDLE)
-					RecordVRMirrorBlit(chainInfo, xrImage, xr.GetSwapchainExtent());
+				if (xr.IsStereoFrame())
+				{
+					// stereo test mode / future profile stereo: same source for both
+					// eyes until profiles provide per-eye renders
+					VkImage leftImage = xr.AcquireEyeImage(0);
+					VkImage rightImage = xr.AcquireEyeImage(1);
+					if (leftImage != VK_NULL_HANDLE)
+						RecordVRMirrorBlit(chainInfo, leftImage, xr.GetEyeExtent());
+					if (rightImage != VK_NULL_HANDLE)
+						RecordVRMirrorBlit(chainInfo, rightImage, xr.GetEyeExtent());
+				}
+				else
+				{
+					VkImage xrImage = xr.AcquireImage();
+					if (xrImage != VK_NULL_HANDLE)
+						RecordVRMirrorBlit(chainInfo, xrImage, xr.GetSwapchainExtent());
+				}
 			}
 			xrFrameStarted = true;
 		}

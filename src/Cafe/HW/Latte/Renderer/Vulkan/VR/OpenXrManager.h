@@ -78,6 +78,16 @@ public:
 	// false when tracking data isn't available yet.
 	bool LocateEyeViews(EyeView outViews[2]);
 
+	// Stereo path: when a frame is stereo (profile renders eye pairs, or the
+	// CEMU_VR_STEREO_TEST=1 developer mode), the renderer blits into both eye
+	// swapchains and the frame is composited as a projection layer instead of the
+	// theater quad. IsStereoFrame is stable between BeginFrame and OnFrameSubmitted.
+	bool IsStereoFrame() const { return m_frameIsStereo; }
+	VkImage AcquireEyeImage(uint32 eyeIndex);
+	// eye views the frame was rendered with; test mode uses the located HMD views
+	const EyeView& GetFrameEyeView(uint32 eyeIndex) const { return m_frameEyeViews[eyeIndex]; }
+	VkExtent2D GetEyeExtent() const { return { m_eyeWidth, m_eyeHeight }; }
+
 	VkExtent2D GetSwapchainExtent() const { return { m_swapchainWidth, m_swapchainHeight }; }
 
 	void Shutdown();
@@ -100,6 +110,17 @@ private:
 	std::vector<XrSwapchainImageVulkan2KHR> m_swapchainImages;
 	uint32 m_swapchainWidth = 1920;
 	uint32 m_swapchainHeight = 1080;
+
+	// stereo eye swapchains (projection layer path)
+	XrSwapchain m_eyeSwapchains[2] = { XR_NULL_HANDLE, XR_NULL_HANDLE };
+	std::vector<XrSwapchainImageVulkan2KHR> m_eyeImages[2];
+	uint32 m_eyeWidth = 0;
+	uint32 m_eyeHeight = 0;
+	bool m_stereoTestMode = false;
+	bool m_frameIsStereo = false;
+	bool m_frameQuadAcquired = false;
+	bool m_frameEyesAcquired[2] = { false, false };
+	EyeView m_frameEyeViews[2] = {};
 
 	XrSessionState m_sessionState = XR_SESSION_STATE_UNKNOWN;
 	std::atomic<bool> m_sessionRunning{ false };
